@@ -216,30 +216,38 @@ class RoPEAttention(nn.Module):
         self.qkv_proj = nn.Linear(dim, 3 * n_heads * head_dim, bias=False)
         self.out_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
-    def _l2_attn(
+    def _scores(self, q: Tensor, k: Tensor) -> Tensor:
+        """Pre-softmax attention scores, ``(B, H, T, T)``.
+
+        ``"dot"``: ``q·kᵀ · scale``.
+
+        ``"l2"``:  score_ij = -‖q_i − k_j‖² · scale
+                            = (2 q·kᵀ − ‖q‖² − ‖k‖²) · scale
+
+        Norms are preserved under rotation, so RoPE still encodes relative
+        positions via the cross-term q·kᵀ.
+        """
+        # q, k: (B, H, T, head_dim)
+        qk = torch.matmul(q, k.transpose(-2, -1))
+        if self.attn_type == "dot":
+            return qk * self.scale
+        q_sq = (q * q).sum(-1, keepdim=True)                          # (B, H, T, 1)
+        k_sq = (k * k).sum(-1, keepdim=True)                          # (B, H, T, 1)
+        return (2.0 * qk - q_sq - k_sq.transpose(-2, -1)) * self.scale
+
+    def _explicit_attn(
         self,
         q: Tensor,
         k: Tensor,
         v: Tensor,
         attn_mask: Tensor | None,
-    ) -> Tensor:
-        """Attention with negative-L2-distance scores.
+    ) -> tuple[Tensor, Tensor]:
+        """Attention with a materialised softmax.
 
-        score_ij = -‖q_i − k_j‖² · scale
-                 = (2 q·kᵀ − ‖q‖² − ‖k‖²) · scale
-
-        Norms are preserved under rotation, so RoPE still encodes relative
-        positions via the cross-term q·kᵀ.
+        The only path for ``"l2"``, and the path for ``"dot"`` when the weights are
+        requested.  Returns ``(out, weights)``, the weights taken *before* dropout.
         """
-        # q, k, v: (B, H, T, head_dim)
-        q_sq = (q * q).sum(-1, keepdim=True)                          # (B, H, T, 1)
-        k_sq = (k * k).sum(-1, keepdim=True)                          # (B, H, T, 1)
-        scores = (
-            2.0 * torch.matmul(q, k.transpose(-2, -1))
-            - q_sq
-            - k_sq.transpose(-2, -1)
-        ) * self.scale                                                  # (B, H, T, T)
-
+        scores = self._scores(q, k)                                     # (B, H, T, T)
         if attn_mask is not None:
             scores = scores + attn_mask
         if self.causal:
@@ -249,16 +257,25 @@ class RoPEAttention(nn.Module):
             ).triu(1)
             scores = scores + causal_mask
 
-        attn = F.softmax(scores, dim=-1)
+        weights = F.softmax(scores, dim=-1)
+        attn = weights
         if self.training and self.dropout > 0.0:
-            attn = F.dropout(attn, p=self.dropout)
-        return torch.matmul(attn, v)
+            attn = F.dropout(weights, p=self.dropout)
+        return torch.matmul(attn, v), weights
 
-    def forward(self, x: Tensor, key_padding_mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        key_padding_mask: Tensor | None = None,
+        need_weights: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]:
         """
         x                : (B, T, dim)
         key_padding_mask : (B, T) True = padding (ignored).
-        returns            (B, T, dim)
+        need_weights     : also return the attention weights.  Takes the
+                           explicit-softmax path, so ``"dot"`` leaves SDPA.
+        returns            (B, T, dim), or ``(out, weights)`` with weights
+                           (B, H, T, T) post-softmax, pre-dropout; row = query.
         """
         B, T, _ = x.shape
         qkv = self.qkv_proj(x).chunk(3, dim=-1)
@@ -281,7 +298,7 @@ class RoPEAttention(nn.Module):
             ).masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
 
         # Sliding window.  Additive like the padding mask, so both paths below take it
-        # unchanged -- SDPA already accepts attn_mask, and _l2_attn already adds it to
+        # unchanged -- SDPA already accepts attn_mask, and _explicit_attn adds it to
         # its scores.  (Passing any explicit mask drops SDPA off the flash kernel, but
         # the padding mask above already does that whenever batches are ragged.)
         if self.attn_window is not None:
@@ -298,7 +315,8 @@ class RoPEAttention(nn.Module):
                 # either way; this only stops them poisoning the rest.
                 attn_mask.diagonal(dim1=-2, dim2=-1).zero_()
 
-        if self.attn_type == "dot":
+        weights = None
+        if self.attn_type == "dot" and not need_weights:
             out = F.scaled_dot_product_attention(
                 q, k, v,
                 attn_mask=attn_mask,
@@ -307,10 +325,11 @@ class RoPEAttention(nn.Module):
                 scale=self.scale,
             )
         else:
-            out = self._l2_attn(q, k, v, attn_mask)
+            out, weights = self._explicit_attn(q, k, v, attn_mask)
 
         out = out.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim)
-        return self.out_proj(out)
+        out = self.out_proj(out)
+        return (out, weights) if need_weights else out
 
 
 # ---------------------------------------------------------------------------
@@ -354,10 +373,21 @@ class TransformerBlock(nn.Module):
             nn.Linear(mlp_ratio * dim, dim),
         )
 
-    def forward(self, x: Tensor, key_padding_mask: Tensor | None = None) -> Tensor:
-        x = x + self.drop(self.attn(self.ln1(x), key_padding_mask=key_padding_mask))
+    def forward(
+        self,
+        x: Tensor,
+        key_padding_mask: Tensor | None = None,
+        need_weights: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """Returns ``x``, or ``(x, weights)`` when ``need_weights`` — see RoPEAttention."""
+        attn = self.attn(self.ln1(x), key_padding_mask=key_padding_mask,
+                         need_weights=need_weights)
+        weights = None
+        if need_weights:
+            attn, weights = attn
+        x = x + self.drop(attn)
         x = x + self.drop(self.mlp(self.ln2(x)))
-        return x
+        return (x, weights) if need_weights else x
 
 
 class TransformerEncoder(nn.Module):
@@ -473,14 +503,27 @@ class SequenceBackbone(nn.Module):
         """
         return _stack_receptive_field(self.blocks)
 
-    def forward(self, batch: AudioBatch) -> Tensor:
+    def forward(
+        self, batch: AudioBatch, return_attn: bool = False
+    ) -> Tensor | tuple[Tensor, list[Tensor]]:
         """
-        batch  : AudioBatch  (B, D, T).
-        returns  (B, T, output_dim).
+        batch       : AudioBatch  (B, D, T).
+        return_attn : also return each block's attention weights.
+        returns       (B, T, output_dim), or ``(features, weights)`` with one
+                      (B, H, T, T) tensor per block (post-softmax, pre-dropout;
+                      row = query, column = key).
         """
         x = self.input_norm(self.input_proj(batch.BTC))
+        weights: list[Tensor] = []
         for i, block in enumerate(self.blocks):
-            x = block(x, key_padding_mask=batch.key_padding_mask)
+            # Padding and, when the batch sets one, inactive steps: an active
+            # query never reads an inactive key, yet keeps its RoPE position.
+            x = block(x, key_padding_mask=batch.key_active_mask,
+                      need_weights=return_attn)
+            if return_attn:
+                x, w = x
+                weights.append(w)
             if i < len(self.transitions):
                 x = self.transitions[i](x)
-        return self.output_norm(x)
+        x = self.output_norm(x)
+        return (x, weights) if return_attn else x

@@ -34,6 +34,8 @@ cu128 = [
   "torchaudio",
   "torchcodec"
 ]
+# audio_utils.data.vad (Silero outer-silence trim); imported lazily.
+vad = ["silero-vad"]
 
 [tool.uv]
 conflicts = [
