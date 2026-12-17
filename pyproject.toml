@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "audio-utils"
-version = "0.2.0"
+version = "0.3.0"
 license = { text = "MIT" }
 requires-python = "==3.12.*"
 # torch is intentionally NOT listed here — the consuming project (e.g. NAC, VIC)
@@ -36,6 +36,8 @@ cu128 = [
 ]
 # audio_utils.data.vad (Silero outer-silence trim); imported lazily.
 vad = ["silero-vad"]
+# audio_utils.alignment (DTW); imported lazily.
+alignment = ["librosa"]
 
 [tool.uv]
 conflicts = [
